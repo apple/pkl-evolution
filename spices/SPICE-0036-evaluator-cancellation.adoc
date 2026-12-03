@@ -1,0 +1,488 @@
+= Evaluator Cancellation
+
+* Proposal: link:./SPICE-0036-evaluator-cancellation.adoc[SPICE-0036]
+* Author: https://github.com/100lalitahegde-eng[Lalita Hegade]
+* Status: TBD
+* Implemented in: TBD
+* Category: Tooling, Language Bindings
+
+== Introduction
+
+This SPICE proposes a way to cancel an evaluation that is already running, without throwing away the evaluator it runs on.
+It adds `Evaluator.cancel()` to the Java API and a `CancelEvaluate` message to the message passing API.
+It also changes how the existing evaluation timeout works: instead of closing the evaluator, a timeout interrupts the evaluation and the evaluator stays usable.
+Closing the evaluator is kept only as a fallback for evaluations that do not stop in time, and in that case clients are told that the evaluator is gone.
+
+Related issues: https://github.com/apple/pkl/issues/1975[apple/pkl#1975], https://github.com/apple/pkl-go/issues/291[apple/pkl-go#291].
+
+== Motivation
+
+Once an evaluation has started, there is no way to stop it other than closing the evaluator.
+
+A language binding talks to `pkl server` over the message passing API.
+Say a Go program calls `EvaluateModule(ctx, ...)` and the context has a deadline, or the caller cancels it.
+The only things the binding can do today are:
+
+* Wait for the evaluation to finish and ignore the context.
+* Kill the `pkl server` process.
+This drops every evaluator that process hosts, together with their module caches, resource caches and external reader processes.
+On pkl-go#291 this was the answer given: "I think the only way to do this is to kill the server".
+* Send `CloseEvaluator`.
+From `Server.handleCloseEvaluator`, this calls `Evaluator.close()`, which calls `polyglotContext.close(true)` and blocks until the running evaluation is cancelled.
+That does stop the evaluation, but it also destroys the evaluator, and the cancelled request is answered with an error that looks like a bug (the "`unreachable code`" path in `EvaluatorImpl.doEvaluate`).
+
+`CreateEvaluatorRequest` does have `timeoutSeconds`, but that is a fixed value for the whole evaluator.
+It cannot express "stop this one request now", for example because a web request was aborted or a user pressed Ctrl-C.
+https://github.com/apple/pkl-go/pull/292[pkl-go#292] exposes the timeout as a stop-gap.
+
+The existing timeout implementation has two further problems, both visible in `EvaluatorImpl`:
+
+. It works by closing the evaluator.
+`TimeoutTask.run()` calls `close()`, which ends in `polyglotContext.close(true)`.
+The comment in `doEvaluate` says so: "timeout implies that evaluator is being closed, which needs to be communicated to the client".
+In the server, nothing communicates that.
+`Server` keeps the evaluator in its `evaluators` map, and a later `EvaluateRequest` for it runs into a closed Truffle context.
+`handleEvaluate` only catches `PklBugException` and `PklException`, so from reading the current code, an `IllegalStateException` from the closed context escapes the executor task and the client never gets a response.
+I have not reproduced this one.
+. The timeout raises a plain `PklException("Evaluation timed out after ...")`.
+There is a `TODO` in `handleTimeout` about using a different exception type "so that clients can tell apart timeouts from other errors".
+
+The conversation on #1975 settled on the direction: use `Context.interrupt` rather than `Context.close` for stopping an evaluation, fall back to closing if the interrupt does not work, and tell clients when the evaluator was closed.
+This SPICE writes that down.
+
+== Proposed Solution
+
+Three changes:
+
+. *Java API.* `Evaluator.cancel()` stops the evaluation that is currently running on that evaluator, if any.
+The cancelled call throws a new `EvaluationCancelledException`.
+The evaluator remains usable.
+. *Timeouts.* When the configured timeout fires, `EvaluatorImpl` does the same thing as `cancel()` and throws `EvaluationTimedOutException`, a subclass of `EvaluationCancelledException`.
+This also resolves the `TODO` in `handleTimeout`.
+The evaluator remains usable.
+. *Message passing API.*
++
+--
+* A new client message, `CancelEvaluate`, with an `evaluatorId` and a `requestId`, cancels one in-flight `EvaluateRequest`.
+The server answers that request with the usual `EvaluateResponse`, with `error` set and with `cancelled` set to `true`.
+* A new server message, `EvaluatorClosed`, with an `evaluatorId` and a `reason`, is sent when an evaluator had to be closed, so that clients can drop their handle.
+--
+
+Stopping an evaluation uses `Context.interrupt(Duration)`.
+It is documented as non-destructive: the context is still usable afterwards.
+If the evaluation has not stopped when the grace period runs out, the evaluator falls back to `Context.close(true)`.
+This is what the existing timeout does today, so the worst case is no worse than the current behavior.
+
+=== Trying `Context.interrupt`
+
+Before writing this I tried `Context.interrupt` against current main, using a local patch that exposed `polyglotContext.interrupt(Duration)` on `EvaluatorImpl`.
+That patch is not part of this proposal.
+What I saw:
+
+* A module with `x = fib(100)` (recursive, never finishes), interrupted from another thread after one second: `interrupt` returned within about 10 ms and the evaluating thread stopped.
+* The evaluator could be used afterwards.
+Evaluating `x = 1` on it worked, and so did evaluating the same module file again with the expression `y`.
+* Interrupting an idle evaluator did nothing, and the evaluator was fine afterwards.
+* The exception that comes out today is not one anyone handles.
+It arrives at `doEvaluate` as `PklBugException` -> `VmBugException` -> `com.oracle.truffle.polyglot.PolyglotEngineImpl$InterruptExecution` ("Execution got interrupted.").
+`PklRootNode.execute` has a `catch (Exception e)` that wraps unknown exceptions in a bug exception.
+So the implementation has to recognize this case; just calling `interrupt` would report a "please file a bug" error.
+* A resource reader blocked in `Thread.sleep` (a stand-in for a slow client-side reader) was woken up by the interrupt with an `InterruptedException`, again wrapped as a bug exception.
+So interrupting does reach blocked host calls, at least ones that respond to `Thread.interrupt`.
+
+I did not test an interrupt during module loading, during an HTTP request, or while waiting on a client reader.
+These are covered under <<resource-cleanup>> below, and need to be tested as part of the implementation.
+
+== Detailed design
+
+=== Java API
+
+`Evaluator` (pkl-core):
+
+[source,java]
+----
+/**
+ * Cancels the evaluation that is currently running on this evaluator, if any.
+ *
+ * <p>This method returns immediately and may be called from any thread, including threads that
+ * are not evaluating. The cancelled {@code evaluate} method throws {@link
+ * EvaluationCancelledException}.
+ *
+ * <p>Cancellation is best effort. If the evaluation does not stop within a grace period (see
+ * below), this evaluator is closed, and the exception reports {@link
+ * EvaluationCancelledException#isEvaluatorClosed()}.
+ *
+ * <p>Calling this method while no evaluation is running has no effect, and does not affect
+ * evaluations started later.
+ *
+ * @since 0.34.0
+ */
+void cancel();
+----
+
+The `@since` value is whatever release this lands in.
+`evaluateOutputBytes` is a precedent for adding a method to this interface in a minor release (`@since 0.29.0`, not a `default` method).
+
+New exceptions in `org.pkl.core`:
+
+[source,java]
+----
+/** Thrown when an evaluation was stopped before it completed. */
+public class EvaluationCancelledException extends PklException {
+  /**
+   * Returns whether the evaluator was closed as part of stopping this evaluation. If true, the
+   * evaluator cannot be used anymore.
+   */
+  public boolean isEvaluatorClosed();
+}
+
+/** Thrown when an evaluation was stopped because the configured timeout elapsed. */
+public class EvaluationTimedOutException extends EvaluationCancelledException {
+  public Duration getTimeout();
+}
+----
+
+Both extend `PklException`, so callers who catch `PklException` today keep working.
+The message of the timeout case stays `Evaluation timed out after N seconds.` (the existing `evaluationTimedOut` entry in `errorMessages.properties`), so the existing test (`EvaluatorTest."evaluation timeout"`, which checks `contains("timed out")`) needs no changes.
+The message for a plain cancel is `Evaluation was cancelled.`
+
+Neither exception carries Pkl stack frames.
+Where the evaluation happened to be when it was interrupted is not meaningful.
+
+=== Behavior
+
+*Thread safety.*
+The `evaluate*` methods are not meant to be called concurrently on one evaluator, and that does not change.
+`cancel()` is the one method that may be called from another thread while an evaluation is running.
+It does not block: it records that the current evaluation is cancelled and hands the interrupt to the evaluator's scheduler thread.
+This matters for two reasons.
+First, `Context.interrupt` throws `IllegalStateException` if the calling thread has the context entered, so calling it synchronously from a logger, a custom `ResourceReader` or any other callback that runs during evaluation would fail.
+Second, the server calls `cancel()` from the transport's reading thread, and that thread also delivers responses from the client's readers.
+It must not wait for the interrupt to complete.
+
+Today `timeoutExecutor` is only created when a timeout is set.
+It becomes a general per-evaluator scheduler that is created lazily (the same single-thread daemon executor as now) and shut down in `close()`.
+
+*What is raised.*
+The thread inside `evaluate*` throws `EvaluationCancelledException`.
+`doEvaluate` already has a rule for the timeout case: if the timeout fired, report it even if evaluation ended with a `VmException`, but do not hide a real bug.
+Cancellation uses the same rule.
+If cancellation was requested for the running evaluation, the following are reported as cancellation:
+
+* the Truffle interrupt itself (`PolyglotEngineImpl$InterruptExecution`, which is internal to Truffle, so it is matched by class name like `CancelExecution` already is, anywhere in the cause chain, since `PklRootNode` wraps it);
+* an `IOException` or `VmException` that is the result of the interrupt, for example from a reader that was woken up by `Thread.interrupt()`.
+
+`PklRootNode` needs a small change so that the interrupt is not turned into a bug report on its way out.
+Other exceptions (stack overflow, genuine `PklBugException`s) still win over a pending cancellation, as they do for the timeout today.
+
+If the evaluation finishes by itself before the interrupt takes effect, the result is returned as normal, and the cancel is dropped.
+When a timeout and a result race, the existing rule applies and the timeout is reported.
+
+*Cancel with nothing running.*
+`cancel()` is a no-op when no evaluation is in progress.
+`EvaluatorImpl` registers the evaluation currently running under a small lock when `doEvaluate` starts and clears it when it ends.
+`cancel()` looks at that registration.
+A cancel that arrives between two evaluations therefore cannot affect the next one.
+
+There is one window this cannot close: the interrupt itself is delivered asynchronously by Truffle.
+If an evaluation ends and a new one starts on the same evaluator in the instant between the check and the delivery, the new one could be interrupted.
+For the server this needs a client that sends a cancel for a request that is just finishing and then immediately sends a new request on the same evaluator.
+See <<open-questions>>.
+
+*Grace period and fallback.*
+The scheduler task calls `polyglotContext.interrupt(grace)`.
+If it returns normally, the evaluation has stopped and the evaluator is usable.
+If it throws `TimeoutException`, the evaluation ignored the interrupt, and the task calls `close()` (the existing method, `close(true)` underneath).
+The evaluating thread then throws `EvaluationCancelledException` with `isEvaluatorClosed() == true`.
+Later calls on the evaluator throw `IllegalStateException`, which is what the `Evaluator` javadoc already documents for closed evaluators.
+The proposed grace period is 3 seconds, the same as the one in link:./SPICE-0009-external-readers.adoc[SPICE-0009] for stopping external reader processes.
+Whether this should be configurable is an open question.
+
+*Closing a running evaluator.*
+When `close()` is called from another thread during an evaluation, `doEvaluate` currently falls into the `CancelExecution` branch, calls `handleTimeout` (which returns when there was no timeout) and then throws `PklBugException.unreachableCode()`.
+With this proposal that case also throws `EvaluationCancelledException` with `isEvaluatorClosed() == true`.
+This is what `Server.close()` runs into when the server shuts down with evaluations in flight.
+
+*Interaction with the timeout.*
+
+* The timeout fires and does the same thing as `cancel()`: interrupt first, fall back to `close()`.
+The only difference is the exception type (`EvaluationTimedOutException`) and message.
+* If `cancel()` and the timeout both fire for the same evaluation, whichever came first determines the exception.
+* The timeout is per `evaluate*` call, as now.
+A cancelled or timed-out evaluation starts the next call with a fresh timeout.
+* Behavior change: an evaluator whose evaluation timed out is usable afterwards, unless the fallback had to close it.
+Before, it was always dead.
+
+[[resource-cleanup]]
+=== Resource cleanup
+
+What happens to the state left behind by an interrupted evaluation:
+
+* *Truffle guest state.* `Context.interrupt` runs guest `finally` blocks.
+Pkl's own cleanup code already assumes any `Throwable` can come through: `VmObject.force` restores its `flags` in a `catch (Throwable)` block, `ClassNode` calls `localContext.clearClassInitState()`, and `VmList` / `VmMap` / `VmSet` / `VmPair` reset `forced`.
+Re-evaluating after an interrupt in the middle of `x = fib(100)` worked in the experiment above.
+* *Module cache.* This one needs care.
+`ModuleCache` has `catch (Exception e)` around module initialization that caches the exception and rethrows it whenever the module is loaded again ("handle error deterministically by caching it").
+If an interrupt arrives while a module is being loaded and that exception is cached, then every later load of that module in the same evaluator would fail with a cancellation error, and the evaluator would be effectively broken even though `cancel()` reported success.
+I have not reproduced this, because the experiment interrupted evaluation of a member, not module loading.
+The implementation must not cache interrupt exceptions there (rethrow without caching, so the next load retries), and needs a test that interrupts during a slow module load.
+* *Resource and module readers on the client.* In the server, the readers are `ExternalResourceResolverImpl` / `ExternalModuleResolverImpl` / `ClientModuleKeyFactory`.
+They send a request to the client and wait on a `CompletableFuture` in `MessageTransports.resolveFuture`.
+Two issues:
++
+--
+** `resolveFuture` catches `InterruptedException`, wraps it in an `IOException` and does not restore the interrupt flag.
+`JdkHttpClient.send` does restore it.
+`resolveFuture` should do the same, and rethrow so that the cancellation path sees it.
+Without that, the read fails with an ordinary-looking I/O error, which the evaluation might treat like any other error.
+** Those resolvers keep a cache of futures keyed by URI (`readResponses`, `listResponses`) for the lifetime of the evaluator.
+If an evaluation is cancelled while waiting for a read, the pending future stays in the map and is completed when the client's late `ReadResourceResponse` arrives (the response handler is only removed when a response comes in, so the late response is not a protocol error).
+A later evaluation that reads the same URI picks up the same future, which is what we want.
+If the client never answers, the next read of that URI also blocks.
+That seems acceptable, but it is an edge worth mentioning.
+--
+* *Threads that cannot be interrupted.* `Context.interrupt` is documented as best effort: "A context thread may not be interruptible if it uses non-interruptible waiting or executes non-interruptible host code."
+That is the case the grace period and `close()` fallback exist for.
+* *External reader processes.* Not touched by a successful interrupt.
+If the evaluator is closed by the fallback, the server closes them like for any `CloseEvaluator`.
+
+=== Message passing API
+
+Two new messages.
+The numbers continue after `CloseExternalProcess` (`0x32`), which is the highest code in `Message.Type` today.
+
+[source,pkl]
+----
+/// Code: 0x33
+/// Type: Client One Way
+///
+/// Asks the server to cancel an in-flight Evaluate request.
+class CancelEvaluate {
+  /// A number identifying the evaluator the request was sent to.
+  evaluatorId: Int
+
+  /// The requestId of the Evaluate request to cancel.
+  requestId: Int
+}
+
+/// Code: 0x34
+/// Type: Server One Way
+///
+/// Tells the client that an evaluator was closed by the server and can no longer be used.
+class EvaluatorClosed {
+  /// A number identifying the evaluator that was closed.
+  evaluatorId: Int
+
+  /// A message explaining why the evaluator was closed.
+  reason: String
+}
+----
+
+`CancelEvaluate` is one-way.
+There is no `CancelEvaluateResponse`.
+The result of the cancellation is the `EvaluateResponse` for the original `requestId`, which the server sends exactly once for every `EvaluateRequest` as it does now.
+
+`EvaluateResponse` gains an optional field, omitted when the request was not cancelled:
+
+[source,pkl]
+----
+/// Set when the evaluation was cancelled or timed out.
+///
+/// Omitted when the request completed normally or failed for another reason.
+cancelled: Boolean?
+----
+
+An older client ignores unknown map keys, so this field is safe to add.
+For a cancelled request the response carries `error` (and no `result`), with the text `Evaluation was cancelled.` or the existing timeout message, and `cancelled` set to `true`.
+Bindings can use the flag instead of matching on the error text.
+
+What the server does when it receives `CancelEvaluate`:
+
+[cols="1,2",options="header"]
+|===
+| State of the request | Behavior
+
+| Running
+| Call `Evaluator.cancel()`.
+The `EvaluateResponse` follows with the cancellation error (or with the result if the evaluation finished first).
+
+| Accepted but not started yet
+| Don't run it.
+Send the `EvaluateResponse` with the cancellation error.
+
+| Already answered, or unknown
+| Ignore it and log a line, the same way `handleCloseEvaluator` treats an unknown evaluator ID.
+|===
+
+The second row matters because `Server` runs all evaluations (for all evaluators) on one single-threaded `executor`.
+A request can sit in that queue behind another long evaluation, and the client should be able to cancel it while it waits.
+To support this the server keeps a map of in-flight requests (`requestId` to a small state object: queued, running, and a `cancelRequested` flag), updated under a lock when a task starts, when it finishes and when a cancel comes in.
+`cancel()` does not block, so holding that lock while calling it is fine.
+
+Because the stream is ordered and `handleEvaluate` registers the request before returning on the transport thread, a `CancelEvaluate` always finds the `EvaluateRequest` it follows.
+A cancel can only be "unknown" if the request was already answered.
+
+When the evaluation comes back with `EvaluationCancelledException` and `isEvaluatorClosed()` is true (the fallback happened, or the evaluator was closed for another reason):
+
+. The server sends the `EvaluateResponse` with the error and `cancelled = true`.
+. The server removes the evaluator from `evaluators` and closes its external reader processes (what `handleCloseEvaluator` does).
+. The server sends `EvaluatorClosed` for that `evaluatorId`.
+. Evaluate requests that are still queued for that evaluator are answered with an error (`Evaluator was closed.`) when their turn comes.
+Today the lookup `evaluators[msg.evaluatorId]` only happens when the request arrives.
+The task now also handles `IllegalStateException` from the closed evaluator, which closes the hang described in the motivation.
+
+After `EvaluatorClosed`, a client may still send `CloseEvaluator` for that ID.
+The server already ignores unknown IDs with a log line.
+
+A client that gets `EvaluatorClosed` should mark its evaluator as closed and fail anything pending on it.
+The ordering above (response first, then `EvaluatorClosed`) means the failed request gets its own error rather than a generic one.
+
+Documentation: `docs/modules/bindings-specification/pages/message-passing-api.adoc` gets two new sections, "Cancel Evaluate" and "Evaluator Closed", and the descriptions of `timeoutSeconds` (in Create Evaluator Request) and of the `error` field of Evaluate Response mention that a timeout now leaves the evaluator usable.
+
+=== Language bindings
+
+Bindings are expected to wire their native cancellation to `CancelEvaluate`.
+They should only send it when talking to a `pkl` binary at or above the release that adds this message.
+Language bindings already resolve a Pkl version (pkl-go does this when it starts the process), so a minimum version check is enough.
+An older server does not know code `0x33`; `Type.fromInt` throws and the decoder turns this into a `DecodeException`, and `CliServer` converts that into a `CliException`, so the server process would exit.
+
+For illustration, in pkl-go (https://github.com/apple/pkl-go/issues/291[pkl-go#291]), where the evaluate calls take a `context.Context`:
+
+[source,go]
+----
+// sketch only
+func (e *evaluator) evaluate(ctx context.Context, ...) ([]byte, error) {
+    resp := e.send(&EvaluateRequest{...})
+    select {
+    case r := <-resp:
+        return r.Result, r.Error
+    case <-ctx.Done():
+        e.send(&CancelEvaluate{EvaluatorId: e.id, RequestId: req.RequestId})
+        r := <-resp // the server still answers
+        return nil, ctx.Err()
+    }
+}
+----
+
+The binding keeps waiting for the `EvaluateResponse` after sending the cancel, so request/response bookkeeping stays simple.
+If it gets `EvaluatorClosed`, it marks the evaluator closed.
+A pkl-go change would follow in a separate PR once the server side exists.
+
+`libpkl` embeds the same `org.pkl.server.Server` (`LibPklInternal`), so it gets this behavior without further changes and only needs to be documented.
+
+=== Testing
+
+* pkl-core: cancel during a long evaluation, then evaluate again with the same evaluator; cancel with nothing running; cancel from inside a logger callback; timeout then reuse; an evaluation that ignores the interrupt gets the fallback (`isEvaluatorClosed()`); `close()` from another thread gives `EvaluationCancelledException`; interrupt during module loading does not poison the module cache; a reader blocked in `resolveFuture` is released.
+* pkl-server: cancel a running request, cancel a queued request, cancel an unknown request, `EvaluatorClosed` after the fallback, requests queued behind a closed evaluator get an error, and codec tests for the two new messages (`ServerMessagePackCodecTest`).
+
+== Compatibility
+
+*Java API.*
+Adding `cancel()` to `Evaluator` is source-incompatible for code outside this repo that implements `Evaluator`.
+Such implementations are unlikely, and the `evaluateOutputBytes` addition had the same effect.
+Inside the repo, `ConfigEvaluatorImpl` wraps an `Evaluator` and needs a forwarding method if `ConfigEvaluator` should expose it; whether that is in the first PR is an open question.
+The new exceptions extend `PklException`, so existing `catch (PklException e)` blocks still work.
+Code that matched on `PklBugException` for the externally-closed case (which looks like a bug report today) will see a different exception.
+
+*Timeouts.*
+`--timeout`, `EvaluatorBuilder.setTimeout` and `timeoutSeconds` keep their meaning and message.
+The only observable difference is that the evaluator remains usable after a timeout, unless the fallback had to close it.
+
+*Message passing API, new client with an older server.*
+Covered under <<Language bindings>>: bindings must version-gate `CancelEvaluate`.
+
+*Message passing API, new server with an older client.*
+`EvaluatorClosed` is sent only after an evaluation was stopped and the evaluator had to be closed.
+An older client does not know this code and fails to decode it.
+Before this change, the same situation (a timeout) closed the evaluator without telling the client at all, and failing loudly is not worse than silently leaving the client with a dead evaluator, but it is a behavior to be aware of.
+The alternative of putting a flag on `EvaluateResponse` avoids it; see <<alternatives-considered>> and <<open-questions>>.
+
+The new `cancelled` field on `EvaluateResponse` is safe for older clients, which ignore unknown map keys.
+
+*Language.*
+There is no change to the Pkl language or the standard library.
+No existing Pkl program behaves differently.
+
+== Future directions
+
+* `pkl eval` could cancel on SIGINT/Ctrl-C and the Gradle plugin could cancel on build cancellation, both using `Evaluator.cancel()`.
+* A cancellation token or a returned future on the evaluate methods, so that a cancel is bound to one specific call.
+* Letting `Server` evaluate on more than one thread.
+The single-threaded executor means a slow evaluation on one evaluator blocks every other evaluator on that server, and cancellation does not change that.
+The queued-cancel handling above would carry over.
+This came up in the pkl-go#291 discussion, where callers run evaluations in parallel; it is outside the scope of this SPICE.
+* Making the grace period configurable on `EvaluatorBuilder` and in the message passing API, if it is not made configurable here.
+* Cancelling in-flight client reads: telling the client that a `ReadResourceRequest` or `ReadModuleRequest` is no longer needed so it can stop its work.
+
+[[alternatives-considered]]
+== Alternatives considered
+
+=== Kill and restart `pkl server`
+
+This is what bindings can do today.
+It works for a single evaluator in a single-purpose process, but it destroys every evaluator on that process, their caches and external reader processes.
+It also does not work when different callers share a server.
+It would make `context.WithTimeout` very costly for programs that evaluate many modules.
+
+=== Only expose the timeout
+
+pkl-go#292 passes the existing timeout to `CreateEvaluatorRequest`.
+A deadline is a good stop-gap, but it is fixed per evaluator, it is not tied to the caller's own context, and it does not cover "the user closed the browser tab" or Ctrl-C.
+
+=== Cancel by closing the evaluator
+
+`CloseEvaluator` already cancels a running evaluation as a side effect.
+Making that the official mechanism needs no new message, but it discards the module cache and everything else about the evaluator on every cancel, and the cancelled request is answered with an error built from a `PklBugException` (the "`unreachable code`" case in `doEvaluate`).
+Callers who evaluate many modules on one evaluator would pay the full cost again after each cancel.
+
+=== Keep the timeout as it is
+
+Leave the timeout as `close(true)` and add cancellation separately.
+This keeps two different stopping mechanisms with different results ("cancelled" keeps the evaluator, "timed out" kills it), and it keeps the silent dead evaluator on the server.
+Using one mechanism for both is simpler to document and to reason about.
+
+=== `CancelEvaluate` without a request ID
+
+Simpler for bindings, but a cancel then means "whatever is running on this evaluator now".
+With the server's queue, a cancel that arrives late can hit the next request instead of the one the caller meant.
+With a `requestId` the server can tell queued, running and finished requests apart.
+
+=== Cancellation token parameter on every `evaluate*` method
+
+More precise than `Evaluator.cancel()`, since a cancel is bound to one call.
+It touches all of the `evaluate*` overloads (including `ConfigEvaluator`) and needs a token type that Java does not have.
+`cancel()` is smaller, and a token could be added later (see <<Future directions>>).
+
+=== Using `Thread.interrupt()` on the evaluating thread
+
+Pkl does not own the calling thread, and a plain thread interrupt does not unwind Truffle execution or run guest `finally` blocks.
+`Context.interrupt` is the supported way to do that, and, as the experiment above shows, it also ends up waking host calls that are blocked.
+
+=== A flag on `EvaluateResponse` instead of `EvaluatorClosed`
+
+Every close happens in the middle of an `EvaluateRequest` (cancel, timeout and the fallback all happen during an evaluation), so the request's own response could carry `evaluatorClosed: Boolean?`.
+An older client ignores unknown map keys, so this has no compatibility problem, unlike a new message code.
+The separate message was suggested in the discussion on #1975, is easier to extend to other reasons for closing an evaluator (for example if the server ever closes idle evaluators), and also covers requests that are still queued.
+The proposal uses the message, with this as the fallback if the compatibility concern outweighs those points.
+
+[[open-questions]]
+== Open questions
+
+. *`EvaluatorClosed` message or a field on `EvaluateResponse`?*
+See the last alternative above.
+The message is what Dan suggested; a field on the response has no compatibility risk with older clients.
+. *Grace period.*
+3 seconds is borrowed from link:./SPICE-0009-external-readers.adoc[SPICE-0009].
+Should it be fixed, or be a setting on `EvaluatorBuilder` and `CreateEvaluatorRequest`?
+. *Naming.*
+`cancel()` vs `interrupt()`, and `CancelEvaluate` (as in the #1975 discussion) vs something that matches `CloseEvaluator` more closely.
+. *The cancel race.*
+A cancel that lands just as an evaluation ends can, in a narrow window, interrupt the next evaluation on the same evaluator.
+Is that acceptable, or should the server only forward a cancel for a request when no other request is queued behind it for the same evaluator?
+. *Scope of the first PR.*
+pkl-core and pkl-server with the spec change first, and pkl-go after, as planned on #1975?
+Does `ConfigEvaluator` (pkl-config-java) get `cancel()` in the same change?
+
+== Acknowledgements
+
+Thanks to Dan Chao (https://github.com/bioball[@bioball]) for the direction on #1975: switching the timeout to `Context.interrupt`, falling back to `Context.close`, and propagating the closed evaluator to clients.
