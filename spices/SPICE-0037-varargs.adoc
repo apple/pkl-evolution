@@ -1,0 +1,35 @@
+= Variadic Parameters and Argument Spreads
+
+* Proposal: link:./SPICE-0037-varargs.adoc[SPICE-0037]
+* Author: https://github.com/HT154[Jen Basch]
+* Status: TBD
+* Implemented in: Pkl 0.34
+* Category: Language, Standard Library, Tooling
+
+== Introduction
+
+
+
+== Motivation
+
+
+
+== Proposed Solution
+
+
+
+== Detailed design
+
+
+
+== Compatibility
+
+
+
+== Future directions
+
+=== `Map` constructor changes
+
+
+
+== Alternatives considered
