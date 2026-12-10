@@ -1,0 +1,32 @@
+= IP and MAC Address Library
+
+* Proposal: link:./SPICE-0038-ip-and-mac-library.adoc[SPICE-0038]
+* Author: https://github.com/HT154[Jen Basch]
+* Status: TBD
+* Implemented in: Pkl 0.34
+* Category: Standard Library
+
+== Introduction
+
+
+
+== Motivation
+
+
+
+== Proposed Solution
+
+
+
+== Detailed design
+
+
+
+== Compatibility
+
+This proposal is purely additive.
+Pkl code using IP and MAC types in `pkl:net` will be incompatible with previous Pkl releases.
+
+== Acknowledgements
+
+Special thanks to https://github.com/lilyball[Lily Ballard] for her work on shoring up IPv6 support in the `pkl.experimental.net` library.
