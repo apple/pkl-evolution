@@ -158,23 +158,6 @@ a.b.c = c
 c = 1
 ----
 
-The same rule applies to entry keys:
-
-[source,pkl]
-----
-b = "b"
-
-obj {
-  // These two `[b]`'s see the same thing.
-  // They both see the module-level `b`, not the thing in the object.
-  a[b].c = 1
-
-  [b] = 1
-
-  b = 2
-}
-----
-
 ==== Entry keys
 
 Entry keys in a flat member's path are evaluated in the scope of the parent object (an eager scope), the same as a regular entry key.
@@ -188,9 +171,9 @@ foo {
 }
 ----
 
-===== Entry keys at the module level
+===== At the module level
 
-Note that entry key paths at the module level can never resolve a lexical or implicit this property lookup.
+Entry key paths at the module level can never resolve a lexical or implicit this property lookup.
 This snippet does not resolve, because the entry key sees the `module - 1` lexical scope (which does not exist).
 
 [source,pkl]
@@ -199,7 +182,7 @@ foo[bar] = 1
 bar = 2
 ----
 
-This is because entry keys are evaluated before the enclosing object gets created.
+This is because entry keys are evaluated before the enclosing object gets created. Therefore, the object's scope does not exist yet.
 This applies to imports as well:
 
 [source,pkl]
@@ -212,7 +195,7 @@ foo[myModule.bar] = 1
 
 ==== Duplicates
 
-A flat member's left-hand side is its path, and the "leaf" is the right-hand most path segment.
+A flat member's left-hand side is its path, and the "leaf" is the right-most path segment.
 
 ----
 a.b.c = 1
@@ -236,6 +219,12 @@ Object/class properties and object entries are also considered leaves:
 a = 1
 a.b = 1
 // Error: duplicate definition of member `a`
+
+obj {
+  ["a"] = 1
+  ["a"].b = 1
+  // Error: duplicate definition of member `"a"`
+}
 ----
 
 Entry keys are duplicated on their (internal) hash code.
@@ -276,13 +265,13 @@ a {
 Paths that are parse-time static can be merged during AST build time.
 However, entry keys that must be dynamically resolved must happen at runtime.
 
-Here, we cannot tell if `elem` and `elem2` are the same prefix or not.
+Here, we cannot tell if `elem1` and `elem2` are the same prefix or not.
 Therefore, the merging happens inside the node that creates `obj`.
 
 [source,pkl]
 ----
 obj {
-  a[elem].c = 1
+  a[elem1].c = 1
   a[elem2].d = 2
 }
 ----
@@ -367,7 +356,7 @@ obj {
 }
 ----
 
-Unwraps into:
+Simplifies to:
 
 [source,pkl]
 ----
@@ -377,7 +366,7 @@ obj {
 }
 ----
 
-Which further unwraps into:
+Which further simplifies to:
 
 [source,pkl]
 ----
@@ -433,6 +422,8 @@ server.port = 8080
 server.tls.enabled = true
 ----
 
+HOCON is a static format, and the merging logic is performed by various parsers.
+
 ==== TOML
 
 Just like HOCON, TOML allows for nested properties separated by `.`.
@@ -444,55 +435,153 @@ server.port = 8080
 server.tls.enabled = true
 ----
 
+Like HOCON, TOML is a static format, and the merging logic is performed by various parsers.
+
 ==== CUE
 
 CUE's flat member syntax uses the `:` separator for nested path elements.
 
 [source,cue]
 ----
-server:host: "127.0.0.1"
-server:port: 8080
-server:tls:enabled: true
+server: host: "127.0.0.1"
+server: port: 8080
+server: tls: enabled: true
 ----
 
 CUE's flat members are purely syntactic sugar.
 
+==== Nickel
+
+Nickel is a configuration language with lazy evaluation and merging, and it is the closest to Pkl's semantic model.
+Record paths separated by `.` are sugar for nested records.
+
+[source,nickel]
+----
+{
+  server.host = "127.0.0.1",
+  server.port = 8080,
+  server.tls.enabled = true,
+}
+----
+
+Records that share a prefix are combined using Nickel's merge operator (`&`).
+Dynamic path segments are supported through string interpolation, for example `"%{expr}"`.
+
+Nickel doesn't have the "leaf only defined once" limitation; it will merge object literals with nested paths:
+
+[source,nickel]
+----
+{
+  server = { port = 8080 },
+  server.host = "127.0.0.1",
+  server.tls.enabled = true,
+}
+----
+
+==== Dhall
+
+Dhall supports dotted field syntax in record literals.
+
+[source,dhall]
+----
+{ server.host = "127.0.0.1"
+, server.port = 8080
+, server.tls.enabled = True
+}
+----
+
+Dhall desugars dotted fields into nested records, and combines duplicate prefixes using its record combine operator (`∧`).
+Conflicting leaves are a type error.
+
+==== Rego
+
+Rego allows rule heads to be references, which means a rule can define a nested path, including entry-style segments.
+
+[source,rego]
+----
+server.host := "127.0.0.1"
+server.port := 8080
+server.tls.enabled := true
+----
+
+Rules that share a prefix are merged into the same object.
+Rego also allows bracketed segments in rule heads, which are evaluated dynamically, similar to Pkl's entry keys.
+
 == Compatibility
 
-Describe the impact of this proposal on any compatibility issues that may arise if this change is implemented.
-
-For changes impacting the core language, describe source compatibility with existing Pkl programs.
-
-For changes to the API, or to the tooling, consider compatibility in terms of API usage, or shell scripting.
+This is purely an addition to the language.
+Existing code will continue to evaluate as-is, and code that uses flat member syntax turn into parse errors in older versions of the language.
 
 == Future directions
 
-Describe any interesting proposals that could build on this proposal in the future.
-This is especially important when these future directions inform the design of the proposal, for example by making sure an attribute encodes enough information to be used for other purposes.
+=== Member predicates as path segments
 
-The rest of the proposal should generally not talk about future directions except by referring to this section.
-It is important not to confuse reviewers about what is covered by this specific proposal.
-If there's a larger vision that needs to be explained in order to understand this proposal, consider link:https://github.com/apple/pkl/discussions/new/choose[starting a discussion] to capture your broader thoughts.
+Possibly, a flat member can contain a member predicate as a segment.
 
-Avoid making affirmative statements in this section, such as "we will" or even "we should".
-Describe the proposals neutrally as possibilities to be considered in the future.
+The following code:
 
-Consider whether any of these future directions should really just be part of the current proposal.
-It's important to make focused, self-contained proposals that can be incrementally implemented and reviewed, but it's also good when proposals feel "complete" rather than leaving significant gaps in their design.
+[source,pkl]
+----
+pods[[label.name == "prod"]].version = "1.0.0"
+----
+
+Can possibly be re-written as:
+
+[source,pkl]
+----
+pods {
+  [[label.name == "prod"]] {
+    version = "1.0.0"
+  }
+}
+----
 
 == Alternatives considered
 
-Describe alternative approaches to addressing the same problem.
-This is an important part of most proposal documents.
-Reviewers are often familiar with other approaches prior to review and may have reasons to prefer them.
-This section is your first opportunity to try to convince them that your approach is the right one, and even if you don't fully succeed, you can help set the terms of the conversation and make the review a much more productive exchange of ideas.
+=== Pure AST transformation
 
-You should be fair about other proposals, but you do not have to be neutral; after all, you are specifically proposing something else.
-Describe any advantages these alternatives might have, but also be sure to explain the disadvantages that led you to prefer the approach in this proposal.
+Possibly, a flat member can be implemented purely as AST transformation.
+This has impact on scoping:
 
-You should update this section during the pitch phase to discuss any particularly interesting alternatives raised by the community.
-You do not need to list every idea raised during the pitch, just the ones you think raise points that are worth discussing.
-Of course, if you decide the alternative is more compelling than what's in the current proposal, you should change the main proposal; be sure to then discuss your previous proposal in this section and explain why the new idea is better.
+[source,pkl]
+----
+a.b.c = b
+// resolves to middle `b`, not module-level `b`
+b = 2
+----
+
+This is much simpler to implement.
+However, this code can be surprising to users: this looks like a resolve of the module-level `b`, but would resolve to the intermediate path part.
+
+=== Grammar: Sigil to start a flat member
+
+A naïve parser will require arbitrary lookahead, in order to differentiate between these two members:
+
+[source,pkl]
+----
+obj {
+  // qualified access
+  foo.bar
+
+  // flat member
+  foo.bar = 1
+}
+----
+
+One possible solution to this problem is to introduce a sigil to start a flat member path. For example, using `^`:
+
+[source,pkl]
+----
+obj {
+  ^foo.bar = 1
+}
+----
+
+This idea is rejected because:
+
+* A parser implementation can first parse the access path, then transform the node if it sees `{` or `=`. This can be done linearly.
+* Starting flat members with a sigil adds visual noise.
+* There is no existing prior art for requiring a sigil to start a flat member path.
 
 == Acknowledgements
 
