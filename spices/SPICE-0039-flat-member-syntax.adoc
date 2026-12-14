@@ -1,0 +1,637 @@
+= Flat Member Syntax
+
+* Proposal: link:./SPICE-0039-flat-member-syntax.adoc[SPICE-0039]
+* Author: link:https://github.com/bioball[Dan Chao]
+* Status: TBD
+* Implemented in: TBD
+* Category: Language
+
+== Introduction
+
+This proposes a new way to declare nested object members in a more terse way, called "flat member syntax".
+
+== Motivation
+
+One of Pkl's pain points today is that deeply nested members also require nested curly braces and indentation.
+
+For example:
+
+[source,pkl]
+----
+foo {
+  bar {
+    baz {
+      biz = 1
+    }
+  }
+}
+----
+
+In sufficiently deep objects, this becomes hard to read and write.
+Additionally, deeply nested objects is common in configuration.
+
+== Proposed Solution
+
+A new syntax is introduced to define nested members on one line.
+
+The above code can be written as:
+
+[source,pkl]
+----
+foo.bar.baz.biz = 5
+----
+
+== Detailed design
+
+=== Grammar
+
+A _flat member_ is an object or class member whose left-hand side consists of a path:
+
+[source,pkl]
+----
+foo.bar = 5
+----
+
+A path can be a mixture of property and entry declarations.
+
+[source,pkl]
+----
+foo["bar"].baz = 5
+----
+
+There are two new node types: a class flat member, and an object flat member.
+
+The only difference between these two are that class flat members must start with an identifier.
+
+In BNF terms:
+
+[source,bnf]
+----
+flatMemberContinue ::= ('.' IDENTIFIER) | ('[' expr ']')
+
+classFlatMember ::= IDENTIFIER flatMemberContinue+ (objectBody+ | objectAssign)
+
+objectFlatMember ::= (IDENTIFIER | '[' expr ']') flatMemberContinue+ (objectBody+ | objectAssign)
+----
+
+Examples:
+
+[source,pkl]
+----
+// parsed as a class flat member because this is at the module level
+bar.baz = 5
+
+obj {
+  // parsed as an object flat member because this is an object body
+  a.b.c = 1
+
+  // object flat member with an amends declaration
+  a.b.c {
+    // continued definition
+    d.e.f = 1
+  }
+}
+
+obj2 {
+  // object flat member that starts with an entry key
+  ["a"].b.c = 1
+}
+----
+
+==== No doc comments, modifiers, nor annotations
+
+The purpose of a flat member is to declare data, and not schema.
+So, a flat member does not admit doc comments, modifiers, nor annotations.
+If any of these should be used at the class level, the flat member should be moved to underneath a parent property.
+
+This is because otherwise their doc comments, annotations, and modifiers would need to be either merged or discarded during <<merging,merging>>, and both of these decisions can be somewhat surprising for users.
+
+Instead of:
+
+[source,pkl]
+----
+extends "Foo.pkl"
+
+fixed bar.baz.biz = 1
+----
+
+This should be written:
+
+[source,pkl]
+----
+extends "Foo.pkl"
+
+fixed bar {
+  baz.biz = 1
+}
+----
+
+=== Behavior
+
+==== Expanded object
+
+A flat member expands to a nested object.
+
+[source,pkl]
+----
+a.b.c = 1
+----
+
+Turns into:
+
+[source,pkl]
+----
+a {
+  b {
+    c = 1
+  }
+}
+----
+
+However, this isn't simply AST transformation.
+The scope of the flat member is the enclosing object.
+
+[source,pkl]
+----
+// `c` sees the module level `c`, not the leaf `c`.
+a.b.c = c
+c = 1
+----
+
+==== Entry keys
+
+Entry keys in a flat member's path are evaluated in the scope of the parent object (an eager scope), the same as a regular entry key.
+In this example, both keys have the same scope:
+
+[source]
+----
+foo {
+  [key1].baz = 1  // `key1` is resolved in the scope of the module body
+  [key2] = 2      // `key2` is resolved in the scope of the module body
+}
+----
+
+===== At the module level
+
+Entry key paths at the module level can never resolve a lexical or implicit this property lookup.
+This snippet does not resolve, because the entry key sees the `module - 1` lexical scope (which does not exist).
+
+[source,pkl]
+----
+foo[bar] = 1
+bar = 2
+----
+
+This is because entry keys are evaluated before the enclosing object gets created. Therefore, the object's scope does not exist yet.
+This applies to imports as well:
+
+[source,pkl]
+----
+import "myModule.pkl"
+
+foo[myModule.bar] = 1
+// Error: cannot find property "myModule"
+----
+
+==== Duplicates
+
+A flat member's left-hand side is its path, and the "leaf" is the right-most path segment.
+
+----
+a.b.c = 1
+    ^ leaf
+----
+
+A flat member's segments cannot coincide with another member that already defines that same segment as a leaf.
+Doing so results in an error:
+
+[source,pkl]
+----
+a.b.c = 1
+a.b.c.d = 1
+// Error: duplicate defintion of member `a.b.c`
+----
+
+Object/class properties and object entries are also considered leaves:
+
+[source,pkl]
+----
+a = 1
+a.b = 1
+// Error: duplicate definition of member `a`
+
+obj {
+  ["a"] = 1
+  ["a"].b = 1
+  // Error: duplicate definition of member `"a"`
+}
+----
+
+Entry keys are duplicated on their (internal) hash code.
+This is also a duplicate:
+
+[source,pkl]
+----
+a[List(1, 2)].c = 1
+a[List(1, 2)] = 2
+// Error: duplicate definition of member `a[List(1, 2)]`
+----
+
+[#merging]
+==== Merging
+
+If two flat members share the same prefix, they are merged into the same object.
+
+[source,pkl]
+----
+a.b.c = 1
+a.b.d = 2
+----
+
+Becomes:
+
+[source,pkl]
+----
+a {
+  b {
+    c = 1
+    d = 2
+  }
+}
+----
+
+===== Merging implementation
+
+Paths that are parse-time static can be merged during AST build time.
+However, entry keys that must be dynamically resolved must happen at runtime.
+
+Here, we cannot tell if `elem1` and `elem2` are the same prefix or not.
+Therefore, the merging happens inside the node that creates `obj`.
+
+[source,pkl]
+----
+obj {
+  a[elem1].c = 1
+  a[elem2].d = 2
+}
+----
+
+==== When Generators
+
+Flat members can be created inside when generator bodies.
+
+[source,pkl]
+----
+foo {
+  when (someCond) {
+    bar.baz = 1
+  }
+}
+----
+
+Flat members conditionally create leaves.
+The following segment conditionally errors, depending on the result of `someCond`.
+
+[source,pkl]
+----
+foo {
+  when (someCond) {
+    bar.baz = 1
+  }
+  bar.baz.biz = 2
+  // Possibly throws with error: duplicate definition of member `bar.baz`.
+}
+----
+
+They otherwise exhibit conditional merging behavior:
+
+[source,pkl]
+----
+foo {
+  when (someCond) {
+    bar.qux = 1
+  }
+  bar.baz.biz = 2
+}
+----
+
+Turns into:
+
+[source,pkl]
+----
+foo {
+  bar {
+    when (someCond) {
+      qux = 1
+    }
+    baz {
+      biz = 2
+    }
+  }
+}
+----
+
+==== For generators
+
+Just like with regular properties, a flat member cannot start with an identifier.
+
+[source,pkl]
+----
+obj {
+  for (elem in someList) {
+    foo.bar.baz = 1
+    // Error: for-generators cannot declare flat members
+  }
+}
+----
+
+Entry keys are otherwise merged. The following declaration:
+
+[source,pkl]
+----
+obj {
+  for (idx, elem in List("hello", "hello")) {
+    [elem][idx] = idx
+  }
+}
+----
+
+Simplifies to:
+
+[source,pkl]
+----
+obj {
+  ["hello"][0] = 0
+  ["hello"][1] = 1
+}
+----
+
+Which further simplifies to:
+
+[source,pkl]
+----
+obj {
+  ["hello"] {
+    [0] = 0
+    [1] = 1
+  }
+}
+----
+
+==== `this`, `outer`, and `super`
+
+The right-hand side of a flat member is evaluated in the scope of the flat member itself, so `this`, `outer`, and `super` refer to the same thing they would for a sibling property.
+They do not refer to the nested objects.
+
+[source,pkl]
+----
+foo.bar = this  // `this` is the module
+qux = this      // `this` is also the module
+----
+
+This also holds when the flat member is inside a nested object:
+
+[source,pkl]
+----
+obj {
+  foo.bar = this // `this` is `obj`
+  qux = this      // `this` is also `obj`
+}
+----
+
+===== As an entry key at the module level
+
+These keywords will always throw if used at the module level as an entry key:
+
+[source,pkl]
+----
+foo[this.bar] = 1
+// Pkl error: cannot reference `this` from here
+----
+
+=== Formatting
+
+Flat members preferably have their right-hand side broken:
+
+[source,pkl]
+----
+aaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbb.ccccccccccccccccccc.ddddddddddddddddddd =
+  aaaaaaaaaaaaaaaaaaaa
+    .bbbbbbbbbbbbbbbbbbb
+    .ccccccccccccccccccc
+    .ddddddddddddddddddd
+----
+
+If the path is long enough, then it is also broken by adding a newline before each path segment, and indenting it:
+
+[source,pkl]
+----
+aaaaaaaaaaaaaaaaaaaa
+  .bbbbbbbbbbbbbbbbbbb
+  .ccccccccccccccccccc
+  .ddddddddddddddddddd =
+  aaaaaaaaaaaaaaaaaaaa
+    .bbbbbbbbbbbbbbbbbbb
+    .ccccccccccccccccccc
+    .ddddddddddddddddddd
+----
+
+Breaking an entry key will break the whole path.
+The entry key's `[` and `]` stay attached to the start and end.
+
+[source,pkl]
+----
+aaaaaaaaaaaaaaaaaaaa
+  [new {
+    foo = 1
+    bar = 2
+  }]
+  .ccccccccccccccccccc
+  .ddddddddddddddddddd =
+  aaaaaaaaaaaaaaaaaaaa
+    .bbbbbbbbbbbbbbbbbbb
+    .ccccccccccccccccccc
+    .ddddddddddddddddddd
+----
+
+
+=== Prior art
+
+==== HOCON
+
+In HOCON, properties can be separated with `.` to created nested members.
+
+[source,hocon]
+----
+server.host = "127.0.0.1"
+server.port = 8080
+server.tls.enabled = true
+----
+
+HOCON is a static format, and the merging logic is performed by various parsers.
+
+==== TOML
+
+Just like HOCON, TOML allows for nested properties separated by `.`.
+
+[source,toml]
+----
+server.host = "127.0.0.1"
+server.port = 8080
+server.tls.enabled = true
+----
+
+Like HOCON, TOML is a static format, and the merging logic is performed by various parsers.
+
+==== CUE
+
+CUE's flat member syntax uses the `:` separator for nested path elements.
+
+[source,cue]
+----
+server: host: "127.0.0.1"
+server: port: 8080
+server: tls: enabled: true
+----
+
+CUE's flat members are purely syntactic sugar.
+
+==== Nickel
+
+Nickel is a configuration language with lazy evaluation and merging, and it is the closest to Pkl's semantic model.
+Record paths separated by `.` are sugar for nested records.
+
+[source,nickel]
+----
+{
+  server.host = "127.0.0.1",
+  server.port = 8080,
+  server.tls.enabled = true,
+}
+----
+
+Records that share a prefix are combined using Nickel's merge operator (`&`).
+Dynamic path segments are supported through string interpolation, for example `"%{expr}"`.
+
+Nickel doesn't have the "leaf only defined once" limitation; it will merge object literals with nested paths:
+
+[source,nickel]
+----
+{
+  server = { port = 8080 },
+  server.host = "127.0.0.1",
+  server.tls.enabled = true,
+}
+----
+
+==== Dhall
+
+Dhall supports dotted field syntax in record literals.
+
+[source,dhall]
+----
+{ server.host = "127.0.0.1"
+, server.port = 8080
+, server.tls.enabled = True
+}
+----
+
+Dhall desugars dotted fields into nested records, and combines duplicate prefixes using its record combine operator (`∧`).
+Conflicting leaves are a type error.
+
+==== Rego
+
+Rego allows rule heads to be references, which means a rule can define a nested path, including entry-style segments.
+
+[source,rego]
+----
+server.host := "127.0.0.1"
+server.port := 8080
+server.tls.enabled := true
+----
+
+Rules that share a prefix are merged into the same object.
+Rego also allows bracketed segments in rule heads, which are evaluated dynamically, similar to Pkl's entry keys.
+
+== Compatibility
+
+This is purely an addition to the language.
+Existing code will continue to evaluate as-is, and code that uses flat member syntax turn into parse errors in older versions of the language.
+
+== Future directions
+
+=== Member predicates as path segments
+
+Possibly, a flat member can contain a member predicate as a segment.
+
+The following code:
+
+[source,pkl]
+----
+pods[[label.name == "prod"]].version = "1.0.0"
+----
+
+Can possibly be re-written as:
+
+[source,pkl]
+----
+pods {
+  [[label.name == "prod"]] {
+    version = "1.0.0"
+  }
+}
+----
+
+== Alternatives considered
+
+=== Pure AST transformation
+
+Possibly, a flat member can be implemented purely as AST transformation.
+This has impact on scoping:
+
+[source,pkl]
+----
+a.b.c = b
+// resolves to middle `b`, not module-level `b`
+b = 2
+----
+
+This is much simpler to implement.
+However, this code can be surprising to users: this looks like a resolve of the module-level `b`, but would resolve to the intermediate path part.
+
+=== Grammar: Sigil to start a flat member
+
+A naïve parser will require arbitrary lookahead, in order to differentiate between these two members:
+
+[source,pkl]
+----
+obj {
+  // qualified access
+  foo.bar
+
+  // flat member
+  foo.bar = 1
+}
+----
+
+One possible solution to this problem is to introduce a sigil to start a flat member path. For example, using `^`:
+
+[source,pkl]
+----
+obj {
+  ^foo.bar = 1
+}
+----
+
+This idea is rejected because:
+
+* A parser implementation can first parse the access path, then transform the node if it sees `{` or `=`. This can be done linearly.
+* Starting flat members with a sigil adds visual noise.
+* There is no existing prior art for requiring a sigil to start a flat member path.
+
+== Acknowledgements
+
+If significant changes or improvements suggested by members of the community were incorporated into the proposal as it developed, take a moment here to thank them for their contributions.
+Pkl Evolution is a collaborative process, and everyone's input should receive recognition!
+
+Generally, you should not acknowledge anyone who is listed as a co-author or as the review manager.
