@@ -1,0 +1,502 @@
+= Flat Member Syntax
+
+* Proposal: link:./SPICE-0039-flat-member-syntax.adoc[SPICE-0039]
+* Author: link:https://github.com/bioball[Dan Chao]
+* Status: TBD
+* Implemented in: TBD
+* Category: Language
+
+== Introduction
+
+This proposes a new way to declare nested object members in a more terse way, called "flat member syntax".
+
+== Motivation
+
+One of Pkl's pain points today is that deeply nested members also require nested curly braces and indentation.
+
+For example:
+
+[source,pkl]
+----
+foo {
+  bar {
+    baz {
+      biz = 1
+    }
+  }
+}
+----
+
+In sufficiently deep objects, this becomes hard to read and write.
+Additionally, deeply nested objects is common in configuration.
+
+== Proposed Solution
+
+A new syntax is introduced to define nested members on one line.
+
+The above code can be written as:
+
+[source,pkl]
+----
+foo.bar.baz.biz = 5
+----
+
+== Detailed design
+
+=== Grammar
+
+A _flat member_ is an object or class member whose left-hand side consists of a path:
+
+[source,pkl]
+----
+foo.bar = 5
+----
+
+A path can be a mixture of property and entry declarations.
+
+[source,pkl]
+----
+foo["bar"].baz = 5
+----
+
+There are two new node types: a class flat member, and an object flat member.
+
+The only difference between these two are that class flat members must start with an identifier.
+
+In BNF terms:
+
+[source,bnf]
+----
+flatMemberContinue ::= ('.' IDENTIFIER) | ('[' expr ']')
+
+classFlatMember ::= IDENTIFIER flatMemberContinue+ (objectBody+ | objectAssign)
+
+objectFlatMember ::= (IDENTIFIER | '[' expr ']') flatMemberContinue+ (objectBody+ | objectAssign)
+----
+
+Examples:
+
+[source,pkl]
+----
+// parsed as a class flat member because this is at the module level
+bar.baz = 5
+
+obj {
+  // parsed as an object flat member because this is an object body
+  a.b.c = 1
+
+  // object flat member with an amends declaration
+  a.b.c {
+    // continued definition
+    d.e.f = 1
+  }
+}
+
+obj2 {
+  // object flat member that starts with an entry key
+  ["a"].b.c = 1
+}
+----
+
+==== No doc comments, modifiers, nor annotations
+
+The purpose of a flat member is to declare data, and not schema.
+So, a flat member does not admit doc comments, modifiers, nor annotations.
+If any of these should be used at the class level, the flat member should be moved to underneath a parent property.
+
+This is because otherwise their doc comments, annotations, and modifiers would need to be either merged or discarded during <<merging,merging>>, and both of these decisions can be somewhat surprising for users.
+
+Instead of:
+
+[source,pkl]
+----
+extends "Foo.pkl"
+
+fixed bar.baz.biz = 1
+----
+
+This should be written:
+
+[source,pkl]
+----
+extends "Foo.pkl"
+
+fixed bar {
+  baz.biz = 1
+}
+----
+
+=== Behavior
+
+==== Expanded object
+
+A flat member expands to a nested object.
+
+[source,pkl]
+----
+a.b.c = 1
+----
+
+Turns into:
+
+[source,pkl]
+----
+a {
+  b {
+    c = 1
+  }
+}
+----
+
+However, this isn't simply AST transformation.
+The scope of the flat member is the enclosing object.
+
+[source,pkl]
+----
+// `c` sees the module level `c`, not the leaf `c`.
+a.b.c = c
+c = 1
+----
+
+The same rule applies to entry keys:
+
+[source,pkl]
+----
+b = "b"
+
+obj {
+  // These two `[b]`'s see the same thing.
+  // They both see the module-level `b`, not the thing in the object.
+  a[b].c = 1
+
+  [b] = 1
+
+  b = 2
+}
+----
+
+==== Entry keys
+
+Entry keys in a flat member's path are evaluated in the scope of the parent object (an eager scope), the same as a regular entry key.
+In this example, both keys have the same scope:
+
+[source]
+----
+foo {
+  [key1].baz = 1  // `key1` is resolved in the scope of the module body
+  [key2] = 2      // `key2` is resolved in the scope of the module body
+}
+----
+
+===== Entry keys at the module level
+
+Note that entry key paths at the module level can never resolve a lexical or implicit this property lookup.
+This snippet does not resolve, because the entry key sees the `module - 1` lexical scope (which does not exist).
+
+[source,pkl]
+----
+foo[bar] = 1
+bar = 2
+----
+
+This is because entry keys are evaluated before the enclosing object gets created.
+This applies to imports as well:
+
+[source,pkl]
+----
+import "myModule.pkl"
+
+foo[myModule.bar] = 1
+// Error: cannot find property "myModule"
+----
+
+==== Duplicates
+
+A flat member's left-hand side is its path, and the "leaf" is the right-hand most path segment.
+
+----
+a.b.c = 1
+    ^ leaf
+----
+
+A flat member's segments cannot coincide with another member that already defines that same segment as a leaf.
+Doing so results in an error:
+
+[source,pkl]
+----
+a.b.c = 1
+a.b.c.d = 1
+// Error: duplicate defintion of member `a.b.c`
+----
+
+Object/class properties and object entries are also considered leaves:
+
+[source,pkl]
+----
+a = 1
+a.b = 1
+// Error: duplicate definition of member `a`
+----
+
+Entry keys are duplicated on their (internal) hash code.
+This is also a duplicate:
+
+[source,pkl]
+----
+a[List(1, 2)].c = 1
+a[List(1, 2)] = 2
+// Error: duplicate definition of member `a[List(1, 2)]`
+----
+
+[#merging]
+==== Merging
+
+If two flat members share the same prefix, they are merged into the same object.
+
+[source,pkl]
+----
+a.b.c = 1
+a.b.d = 2
+----
+
+Becomes:
+
+[source,pkl]
+----
+a {
+  b {
+    c = 1
+    d = 2
+  }
+}
+----
+
+===== Merging implementation
+
+Paths that are parse-time static can be merged during AST build time.
+However, entry keys that must be dynamically resolved must happen at runtime.
+
+Here, we cannot tell if `elem` and `elem2` are the same prefix or not.
+Therefore, the merging happens inside the node that creates `obj`.
+
+[source,pkl]
+----
+obj {
+  a[elem].c = 1
+  a[elem2].d = 2
+}
+----
+
+==== When Generators
+
+Flat members can be created inside when generator bodies.
+
+[source,pkl]
+----
+foo {
+  when (someCond) {
+    bar.baz = 1
+  }
+}
+----
+
+Flat members conditionally create leaves.
+The following segment conditionally errors, depending on the result of `someCond`.
+
+[source,pkl]
+----
+foo {
+  when (someCond) {
+    bar.baz = 1
+  }
+  bar.baz.biz = 2
+  // Possibly throws with error: duplicate definition of member `bar.baz`.
+}
+----
+
+They otherwise exhibit conditional merging behavior:
+
+[source,pkl]
+----
+foo {
+  when (someCond) {
+    bar.qux = 1
+  }
+  bar.baz.biz = 2
+}
+----
+
+Turns into:
+
+[source,pkl]
+----
+foo {
+  bar {
+    when (someCond) {
+      qux = 1
+    }
+    baz {
+      biz = 2
+    }
+  }
+}
+----
+
+==== For generators
+
+Just like with regular properties, a flat member cannot start with an identifier.
+
+[source,pkl]
+----
+obj {
+  for (elem in someList) {
+    foo.bar.baz = 1
+    // Error: for-generators cannot declare flat members
+  }
+}
+----
+
+Entry keys are otherwise merged. The following declaration:
+
+[source,pkl]
+----
+obj {
+  for (idx, elem in List("hello", "hello")) {
+    [elem][idx] = idx
+  }
+}
+----
+
+Unwraps into:
+
+[source,pkl]
+----
+obj {
+  ["hello"][0] = 0
+  ["hello"][1] = 1
+}
+----
+
+Which further unwraps into:
+
+[source,pkl]
+----
+obj {
+  ["hello"] {
+    [0] = 0
+    [1] = 1
+  }
+}
+----
+
+==== `this`, `outer`, and `super`
+
+The right-hand side of a flat member is evaluated in the scope of the flat member itself, so `this`, `outer`, and `super` refer to the same thing they would for a sibling property.
+They do not refer to the nested objects.
+
+[source,pkl]
+----
+foo.bar = this  // `this` is the module
+qux = this      // `this` is also the module
+----
+
+This also holds when the flat member is inside a nested object:
+
+[source,pkl]
+----
+obj {
+  foo.bar = this // `this` is `obj`
+  qux = this      // `this` is also `obj`
+}
+----
+
+===== As an entry key at the module level
+
+These keywords will always throw if used at the module level as an entry key:
+
+[source,pkl]
+----
+foo[this.bar] = 1
+// Pkl error: cannot reference `this` from here
+----
+
+=== Prior art
+
+==== HOCON
+
+In HOCON, properties can be separated with `.` to created nested members.
+
+[source,hocon]
+----
+server.host = "127.0.0.1"
+server.port = 8080
+server.tls.enabled = true
+----
+
+==== TOML
+
+Just like HOCON, TOML allows for nested properties separated by `.`.
+
+[source,toml]
+----
+server.host = "127.0.0.1"
+server.port = 8080
+server.tls.enabled = true
+----
+
+==== CUE
+
+CUE's flat member syntax uses the `:` separator for nested path elements.
+
+[source,cue]
+----
+server:host: "127.0.0.1"
+server:port: 8080
+server:tls:enabled: true
+----
+
+CUE's flat members are purely syntactic sugar.
+
+== Compatibility
+
+Describe the impact of this proposal on any compatibility issues that may arise if this change is implemented.
+
+For changes impacting the core language, describe source compatibility with existing Pkl programs.
+
+For changes to the API, or to the tooling, consider compatibility in terms of API usage, or shell scripting.
+
+== Future directions
+
+Describe any interesting proposals that could build on this proposal in the future.
+This is especially important when these future directions inform the design of the proposal, for example by making sure an attribute encodes enough information to be used for other purposes.
+
+The rest of the proposal should generally not talk about future directions except by referring to this section.
+It is important not to confuse reviewers about what is covered by this specific proposal.
+If there's a larger vision that needs to be explained in order to understand this proposal, consider link:https://github.com/apple/pkl/discussions/new/choose[starting a discussion] to capture your broader thoughts.
+
+Avoid making affirmative statements in this section, such as "we will" or even "we should".
+Describe the proposals neutrally as possibilities to be considered in the future.
+
+Consider whether any of these future directions should really just be part of the current proposal.
+It's important to make focused, self-contained proposals that can be incrementally implemented and reviewed, but it's also good when proposals feel "complete" rather than leaving significant gaps in their design.
+
+== Alternatives considered
+
+Describe alternative approaches to addressing the same problem.
+This is an important part of most proposal documents.
+Reviewers are often familiar with other approaches prior to review and may have reasons to prefer them.
+This section is your first opportunity to try to convince them that your approach is the right one, and even if you don't fully succeed, you can help set the terms of the conversation and make the review a much more productive exchange of ideas.
+
+You should be fair about other proposals, but you do not have to be neutral; after all, you are specifically proposing something else.
+Describe any advantages these alternatives might have, but also be sure to explain the disadvantages that led you to prefer the approach in this proposal.
+
+You should update this section during the pitch phase to discuss any particularly interesting alternatives raised by the community.
+You do not need to list every idea raised during the pitch, just the ones you think raise points that are worth discussing.
+Of course, if you decide the alternative is more compelling than what's in the current proposal, you should change the main proposal; be sure to then discuss your previous proposal in this section and explain why the new idea is better.
+
+== Acknowledgements
+
+If significant changes or improvements suggested by members of the community were incorporated into the proposal as it developed, take a moment here to thank them for their contributions.
+Pkl Evolution is a collaborative process, and everyone's input should receive recognition!
+
+Generally, you should not acknowledge anyone who is listed as a co-author or as the review manager.
