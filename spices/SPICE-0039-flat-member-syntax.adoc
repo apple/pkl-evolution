@@ -409,6 +409,52 @@ foo[this.bar] = 1
 // Pkl error: cannot reference `this` from here
 ----
 
+=== Formatting
+
+Flat members preferably have their right-hand side broken:
+
+[source,pkl]
+----
+aaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbb.ccccccccccccccccccc.ddddddddddddddddddd =
+  aaaaaaaaaaaaaaaaaaaa
+    .bbbbbbbbbbbbbbbbbbb
+    .ccccccccccccccccccc
+    .ddddddddddddddddddd
+----
+
+If the path is long enough, then it is also broken by adding a newline before each path segment, and indenting it:
+
+[source,pkl]
+----
+aaaaaaaaaaaaaaaaaaaa
+  .bbbbbbbbbbbbbbbbbbb
+  .ccccccccccccccccccc
+  .ddddddddddddddddddd =
+  aaaaaaaaaaaaaaaaaaaa
+    .bbbbbbbbbbbbbbbbbbb
+    .ccccccccccccccccccc
+    .ddddddddddddddddddd
+----
+
+Breaking an entry key will break the whole path.
+The entry key's `[` and `]` stay attached to the start and end.
+
+[source,pkl]
+----
+aaaaaaaaaaaaaaaaaaaa
+  [new {
+    foo = 1
+    bar = 2
+  }]
+  .ccccccccccccccccccc
+  .ddddddddddddddddddd =
+  aaaaaaaaaaaaaaaaaaaa
+    .bbbbbbbbbbbbbbbbbbb
+    .ccccccccccccccccccc
+    .ddddddddddddddddddd
+----
+
+
 === Prior art
 
 ==== HOCON
