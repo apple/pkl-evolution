@@ -1,0 +1,116 @@
+= Nested generators
+
+* Proposal: link:./SPICE-0040-nested-generators.adoc[SPICE-0040]
+* Author: https://github.com/srueg[Simon Rüegg]
+* Status: TBD
+* Implemented in: TBD
+* Category: Language, Tooling
+
+== Introduction
+
+This SPICE proposes allowing the body of a `when` or `for` generator, including the `else` part of a `when` generator, to be another generator instead of an object body.
+
+== Motivation
+
+Choosing between more than two branches, or filtering a `for` generator, requires nesting generators in object bodies:
+
+[source,pkl]
+----
+parrot {
+  when (talent == "singing") {
+    hobby = "singing"
+  } else {
+    when (talent == "dancing") {
+      hobby = "dancing"
+    } else {
+      hobby = "whistling"
+    }
+  }
+}
+
+longLivedBirds {
+  for (name, lifespan in lifespans) {
+    when (lifespan > 10) {
+      name
+    }
+  }
+}
+----
+
+Each level adds indentation, and a long `else` chain drifts to the right.
+`if` expressions do not have this problem, since `else if` chains without extra nesting.
+
+== Proposed Solution
+
+A generator can directly follow the header of a `when` or `for` generator, or the `else` keyword:
+
+[source,pkl]
+----
+parrot {
+  when (talent == "singing") {
+    hobby = "singing"
+  } else when (talent == "dancing") {
+    hobby = "dancing"
+  } else {
+    hobby = "whistling"
+  }
+}
+
+longLivedBirds {
+  for (name, lifespan in lifespans) when (lifespan > 10) {
+    name
+  }
+}
+----
+
+`else when` works like `else if`.
+Any combination is allowed, for example `for (x in xs) for (y in ys) { ... }` or `when (a) for (x in xs) { ... }`.
+
+== Detailed design
+
+The grammar of `when` and `for` generators changes from `objectBody` to `generatorBody` in each body position:
+
+----
+generatorBody ::= objectBody | whenGenerator | forGenerator
+whenGenerator ::= "when" "(" expr ")" generatorBody ("else" generatorBody)?
+forGenerator  ::= "for" "(" parameter ("," parameter)? "in" expr ")" generatorBody
+----
+
+A nested generator has the same semantics as the same generator wrapped in an object body.
+Existing restrictions still apply, for example a `for` generator nested in a `when` generator cannot generate properties.
+
+=== pkl-parser
+
+A sealed `GeneratorBody` interface is implemented by `ObjectBody`, `WhenGenerator` and `ForGenerator`.
+`WhenGenerator.getThenClause()`, `WhenGenerator.getElseClause()` and `ForGenerator.getBody()` return `GeneratorBody`.
+
+=== Generic parser and `pkl:syntax`
+
+The body of a `when_generator` or `for_generator` node can be a `when_generator` or `for_generator` node.
+
+=== pkl-intellij and tree-sitter-pkl
+
+The grammars are updated to accept nested generators.
+
+=== pkl-formatter
+
+Nested generators stay on the same line as the preceding `)` or `else`.
+
+== Compatibility
+
+The grammar change only admits inputs that were previously invalid.
+Existing code parses to the same tree as before.
+Users of `pkl:syntax` that assume the body of a generator is always an `object_body` need to handle nested generators.
+
+Changing the return types of `WhenGenerator` and `ForGenerator` is a breaking change for users of the `pkl-parser` AST.
+
+== Alternatives considered
+
+=== Only allow `else when`
+
+`else when` could be desugared in the parser into an `else` clause containing a single `when` generator (https://github.com/apple/pkl/pull/2050[apple/pkl#2050]).
+This keeps the `pkl-parser` API unchanged, but the AST no longer matches the source, and `for` generators would still need nesting.
+
+== Acknowledgements
+
+Thanks to https://github.com/HT154[@HT154] for the idea of allowing generators in place of object bodies, and to https://github.com/bioball[@bioball] for suggesting it as the general form of `else when`.
