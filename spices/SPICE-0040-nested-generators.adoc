@@ -88,9 +88,36 @@ A sealed `GeneratorBody` interface is implemented by `ObjectBody`, `WhenGenerato
 
 The body of a `when_generator` or `for_generator` node can be a `when_generator` or `for_generator` node.
 
-=== pkl-intellij and tree-sitter-pkl
+=== Editor tooling
 
-The grammars are updated to accept nested generators.
+The grammars of pkl-intellij and tree-sitter-pkl are updated to accept nested generators.
+
+pkl-intellij and pkl-lsp will offer a quick fix to lift a generator that is the only member of a generator's object body.
+For example, this:
+
+[source,pkl]
+----
+foo {
+  for (bar in baz) {
+    when (bar.isOdd) {
+      bar
+    }
+  }
+}
+----
+
+becomes:
+
+[source,pkl]
+----
+foo {
+  for (bar in baz) when (bar.isOdd) {
+    bar
+  }
+}
+----
+
+The quick fix is only offered if the project's Pkl version is 0.34 or later.
 
 === pkl-formatter
 
